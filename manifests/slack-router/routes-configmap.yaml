@@ -1,3 +1,14 @@
+# EXAMPLE ONLY — illustrative schema, not a deployment input.
+#
+# The real route table is rendered at deploy time from a file on the operator's
+# machine:
+#
+#   scripts/prepare-slack-router --routes-file ~/.config/slack-router/routes.json
+#
+# The committed copy below documents the routes.json schema the router
+# validates. It contains no real channel IDs or gateway hostnames; never add
+# them here. The rendered ConfigMap replaces this file in the private output
+# directory and this file is left untouched.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,29 +22,29 @@ data:
   routes.json: |
     {
       "gateways": {
-        "triage-claw": {
-          "baseUrl": "${GATEWAY_TRIAGE_CLAW_URL}",
+        "gateway-a": {
+          "baseUrl": "https://gateway-a.example.invalid:8080",
           "channel": "C0EXAMPLE_TRIAGE",
           "caBundleFile": "/etc/slack-router/ca/ca.crt"
         },
-        "codex": {
-          "baseUrl": "${GATEWAY_CODEX_URL}",
+        "gateway-b": {
+          "baseUrl": "https://gateway-b.example.invalid:8080",
           "channel": "C0EXAMPLE_CODEX",
           "caBundleFile": "/etc/slack-router/ca/ca.crt"
         },
-        "enmaas-glm": {
-          "baseUrl": "${GATEWAY_ENMAAS_GLM_URL}",
+        "gateway-c": {
+          "baseUrl": "https://gateway-c.example.invalid:8080",
           "channel": "C0EXAMPLE_GLM",
           "caBundleFile": "/etc/slack-router/ca/ca.crt"
         },
-        "omeragent": {
-          "baseUrl": "${GATEWAY_OMERAGENT_URL}",
+        "gateway-d": {
+          "baseUrl": "https://gateway-d.example.invalid:8080",
           "channel": "C0EXAMPLE_OMER",
           "caBundleFile": "/etc/slack-router/ca/ca.crt"
         },
-        "fifth-agent": {
-          "baseUrl": "${GATEWAY_FIFTH_AGENT_URL}",
-          "channel": "C0REPLACEME",
+        "gateway-e": {
+          "baseUrl": "https://gateway-e.example.invalid:8080",
+          "channel": "C0EXAMPLE_EXTRA",
           "caBundleFile": "/etc/slack-router/ca/ca.crt"
         }
       }

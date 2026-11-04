@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Render the Slack router manifests into a private directory and prepare the
-# signing Secret and gateway CA ConfigMap inputs.
+# signing Secret, gateway CA ConfigMap and route table inputs.
+#
+# The route table is deployment input: it comes from an operator-supplied JSON
+# file outside the repository and replaces the illustrative ConfigMap that is
+# committed here. Never commit real channel IDs or gateway hostnames.
 #
 # This helper never applies cluster resources and never prints secret values.
 # It mirrors scripts/prepare-slack: prepare private inputs, inspect them, then
@@ -13,27 +17,39 @@ usage() {
 Usage: scripts/prepare-slack-router [options]
 
 Render manifests/slack-router into a private output directory with the
-cluster's DNS domain, image digest, gateway Service URLs and CA bundle.
+cluster's DNS domain, image digest, operator-supplied route table and CA bundle.
 
 Options:
   --host HOST                 Public Route host (default: slack-router.<apps-domain>)
   --image IMAGE               Router image pinned by digest (required)
   --signing-secret-file FILE  File containing the Slack app signing secret (required)
+  --routes-file FILE          Operator-supplied JSON route table with the real
+                              channel IDs and gateway URLs; must live outside
+                              the repository (required)
   --ca-file FILE              CA bundle used to verify the gateway certificate
   --issuer NAME               Namespaced cert-manager Issuer holding the gateway CA
   --output-dir DIR            Private output directory
                               (default: $HOME/.local/state/oce/slack-router)
   --force                     Replace an existing output directory or Secret
-  --render-only               Do not read the cluster. Requires --host, --image
-                              and --ca-file; skips the existing-Secret check.
+  --render-only               Do not read the cluster. Requires --host, --image,
+                              --signing-secret-file, --routes-file and --ca-file;
+                              skips the existing-Secret check.
   -h, --help                  Show this help.
 
 Environment fallbacks:
   KUBECONFIG, SLACK_ROUTER_HOST, SLACK_ROUTER_IMAGE, SLACK_SIGNING_SECRET_FILE,
-  SLACK_ROUTER_GATEWAY_CA_FILE, SLACK_ROUTER_ISSUER, SLACK_ROUTER_OUTPUT_DIRECTORY,
-  SLACK_ROUTER_GATEWAY_NAMESPACE, SLACK_ROUTER_GATEWAY_PORT,
-  GATEWAY_TRIAGE_CLAW_URL, GATEWAY_CODEX_URL, GATEWAY_ENMAAS_GLM_URL,
-  GATEWAY_OMERAGENT_URL, GATEWAY_FIFTH_AGENT_URL.
+  SLACK_ROUTER_ROUTES_FILE, SLACK_ROUTER_GATEWAY_CA_FILE, SLACK_ROUTER_ISSUER,
+  SLACK_ROUTER_OUTPUT_DIRECTORY, SLACK_ROUTER_GATEWAY_NAMESPACE.
+
+The routes file is JSON of the shape the router validates:
+
+  {"gateways":{"<id>":{"baseUrl":"https://...","channel":"C0...",
+  "caBundleFile":"/etc/slack-router/ca/ca.crt"}}}
+
+It carries deployment-specific channel IDs and gateway URLs, so keep it outside
+the repository and restrict it with chmod 600. The committed
+manifests/slack-router/routes-configmap.yaml is an illustrative schema only;
+this helper replaces it with the routes file when rendering.
 
 scripts/validate-installation is not applicable: this recipe changes no
 Installation or Helm input. Validation is a local kustomize render plus
@@ -51,11 +67,11 @@ namespace='oce-slack-routing'
 signing_secret_name='slack-router-signing'
 ca_configmap_name='slack-router-gateway-ca'
 gateway_namespace="${SLACK_ROUTER_GATEWAY_NAMESPACE:-openclaw-system}"
-gateway_port="${SLACK_ROUTER_GATEWAY_PORT:-8080}"
 
 host="${SLACK_ROUTER_HOST:-}"
 image="${SLACK_ROUTER_IMAGE:-}"
 signing_secret_file="${SLACK_SIGNING_SECRET_FILE:-}"
+routes_file="${SLACK_ROUTER_ROUTES_FILE:-}"
 ca_file="${SLACK_ROUTER_GATEWAY_CA_FILE:-}"
 issuer="${SLACK_ROUTER_ISSUER:-}"
 output_dir="${SLACK_ROUTER_OUTPUT_DIRECTORY:-$HOME/.local/state/oce/slack-router}"
@@ -67,6 +83,7 @@ while [[ $# -gt 0 ]]; do
     --host) host="${2:?--host needs a value}"; shift 2 ;;
     --image) image="${2:?--image needs a value}"; shift 2 ;;
     --signing-secret-file) signing_secret_file="${2:?--signing-secret-file needs a value}"; shift 2 ;;
+    --routes-file) routes_file="${2:?--routes-file needs a value}"; shift 2 ;;
     --ca-file) ca_file="${2:?--ca-file needs a value}"; shift 2 ;;
     --issuer) issuer="${2:?--issuer needs a value}"; shift 2 ;;
     --output-dir) output_dir="${2:?--output-dir needs a value}"; shift 2 ;;
@@ -96,6 +113,88 @@ case "$secret_parent/" in
   "$repository/"*) die 'Keep the Slack signing secret outside the repository.' ;;
 esac
 
+[[ -n "$routes_file" ]] || die 'Set --routes-file (or SLACK_ROUTER_ROUTES_FILE) to the operator-supplied JSON route table.'
+[[ -f "$routes_file" && -s "$routes_file" ]] ||
+  die "Routes file is missing or empty: $routes_file"
+routes_parent=$(cd -- "$(dirname -- "$routes_file")" && pwd -P)
+routes_file="$routes_parent/$(basename -- "$routes_file")"
+case "$routes_file" in
+  "$repository/"*) die 'Keep the Slack router routes file outside the repository.' ;;
+esac
+routes_mode=$(python3 -I -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$routes_file")
+if [[ "$routes_mode" != 600 ]]; then
+  printf 'warning: routes file %s has mode %s; chmod 600 is recommended.\n' "$routes_file" "$routes_mode" >&2
+fi
+
+# Validate against the schema the router enforces. Python keeps this check
+# independent of jq and yq.
+python3 -I - "$routes_file" <<'PY'
+import json
+import sys
+from urllib.parse import urlparse
+
+path = sys.argv[1]
+
+
+def fail(message):
+    raise SystemExit(f'Invalid routes file {path}: {message}')
+
+
+try:
+    with open(path, encoding='utf-8') as handle:
+        raw = json.load(handle)
+except json.JSONDecodeError as error:
+    fail(f'not valid JSON ({error})')
+
+if not isinstance(raw, dict):
+    fail('must contain a JSON object')
+gateways = raw.get('gateways')
+if not isinstance(gateways, dict) or not gateways:
+    fail('must contain a non-empty "gateways" object')
+
+seen = {}
+for gateway_id, spec in gateways.items():
+    if not isinstance(gateway_id, str) or not gateway_id:
+        fail('gateway ids must be non-empty strings')
+    if not isinstance(spec, dict):
+        fail(f'gateways.{gateway_id} must be an object')
+
+    base_url = spec.get('baseUrl')
+    if not isinstance(base_url, str) or not base_url.strip():
+        fail(f'gateways.{gateway_id}.baseUrl must be a non-empty string')
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        fail(f'gateways.{gateway_id}.baseUrl must be an absolute http(s) URL')
+    if parsed.query or parsed.fragment:
+        fail(f'gateways.{gateway_id}.baseUrl must not contain a query string or fragment')
+
+    channels = []
+    if 'channel' in spec:
+        channel = spec['channel']
+        if not isinstance(channel, str) or not channel.strip():
+            fail(f'gateways.{gateway_id}.channel must be a non-empty string')
+        channels.append(channel)
+    if 'channels' in spec:
+        extra = spec['channels']
+        if not isinstance(extra, list) or any(
+                not isinstance(item, str) or not item.strip() for item in extra):
+            fail(f'gateways.{gateway_id}.channels must be an array of non-empty strings')
+        channels.extend(extra)
+    if not channels:
+        fail(f'gateways.{gateway_id} must define "channel" or "channels"')
+    for channel in set(channels):
+        if channel in seen:
+            fail(f'channel {channel} is mapped by both "{seen[channel]}" and "{gateway_id}"')
+        seen[channel] = gateway_id
+
+    if 'caBundleFile' in spec:
+        ca_bundle = spec['caBundleFile']
+        if not isinstance(ca_bundle, str) or not ca_bundle:
+            fail(f'gateways.{gateway_id}.caBundleFile must be a non-empty path')
+    if 'insecureSkipVerify' in spec and not isinstance(spec['insecureSkipVerify'], bool):
+        fail(f'gateways.{gateway_id}.insecureSkipVerify must be a boolean')
+PY
+
 if [[ "$render_only" != true ]]; then
   : "${KUBECONFIG:?Set the dedicated target-cluster kubeconfig}"
   oc whoami
@@ -119,17 +218,6 @@ if [[ "$image" == *REPLACE_ME* && "$render_only" != true ]]; then
   die 'Replace the REPLACE_ME image digest before rendering a real deployment.'
 fi
 
-default_gateway_url() {
-  printf 'https://gateway-%s.%s.svc:%s' "$1" "$gateway_namespace" "$gateway_port"
-}
-
-GATEWAY_TRIAGE_CLAW_URL="${GATEWAY_TRIAGE_CLAW_URL:-$(default_gateway_url triage-claw)}"
-GATEWAY_CODEX_URL="${GATEWAY_CODEX_URL:-$(default_gateway_url codex)}"
-GATEWAY_ENMAAS_GLM_URL="${GATEWAY_ENMAAS_GLM_URL:-$(default_gateway_url enmaas-glm)}"
-GATEWAY_OMERAGENT_URL="${GATEWAY_OMERAGENT_URL:-$(default_gateway_url omeragent)}"
-GATEWAY_FIFTH_AGENT_URL="${GATEWAY_FIFTH_AGENT_URL:-$(default_gateway_url fifth-agent)}"
-export GATEWAY_TRIAGE_CLAW_URL GATEWAY_CODEX_URL GATEWAY_ENMAAS_GLM_URL
-export GATEWAY_OMERAGENT_URL GATEWAY_FIFTH_AGENT_URL
 export SLACK_ROUTER_HOST="$host"
 export SLACK_ROUTER_IMAGE="$image"
 
@@ -185,10 +273,41 @@ fi
 install -d -m 700 -- "$output_dir"
 chmod 700 -- "$output_dir"
 
-subst_vars='$SLACK_ROUTER_HOST $GATEWAY_TRIAGE_CLAW_URL $GATEWAY_CODEX_URL $GATEWAY_ENMAAS_GLM_URL $GATEWAY_OMERAGENT_URL $GATEWAY_FIFTH_AGENT_URL'
-for name in namespace deployment service route networkpolicy routes-configmap; do
+subst_vars='$SLACK_ROUTER_HOST'
+for name in namespace deployment service route networkpolicy; do
   envsubst "$subst_vars" < "$repository/manifests/slack-router/$name.yaml" > "$output_dir/$name.yaml"
 done
+
+# Replace the committed illustrative ConfigMap with the operator-supplied route
+# table. The routes file is embedded verbatim as the routes.json block scalar.
+python3 -I - "$output_dir/routes-configmap.yaml" "$routes_file" <<'PY'
+import sys
+
+output, routes = sys.argv[1], sys.argv[2]
+with open(routes, encoding='utf-8') as handle:
+    text = handle.read()
+if not text.endswith('\n'):
+    text += '\n'
+body = ''.join(
+    '    ' + line if line.strip() else line
+    for line in text.splitlines(keepends=True)
+)
+header = '''\
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: slack-router-routes
+  namespace: oce-slack-routing
+  labels:
+    app.kubernetes.io/name: oce-slack-router
+    app.kubernetes.io/component: slack-router
+    app.kubernetes.io/part-of: oce
+data:
+  routes.json: |
+'''
+with open(output, 'w', encoding='utf-8') as handle:
+    handle.write(header + body)
+PY
 
 # The template keeps a visible digest placeholder rather than an empty tag.
 # Replace that exact literal with the operator-supplied digest.
@@ -231,15 +350,10 @@ resources:
   - networkpolicy.yaml
 EOF
 
-printf '{\n  "host": "%s",\n  "image": "%s",\n  "issuer": "%s",\n  "gatewayNamespace": "%s",\n  "gatewayPort": "%s"\n}\n' \
-  "$host" "$image" "${issuer:-}" "$gateway_namespace" "$gateway_port" > "$output_dir/metadata.json"
+printf '{\n  "host": "%s",\n  "image": "%s",\n  "issuer": "%s",\n  "gatewayNamespace": "%s"\n}\n' \
+  "$host" "$image" "${issuer:-}" "$gateway_namespace" > "$output_dir/metadata.json"
 
 oc kustomize "$output_dir" >/dev/null
-
-if command -v yq >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-  yq -e '.data["routes.json"]' "$output_dir/routes-configmap.yaml" | jq -e '.gateways | length > 0' >/dev/null ||
-    die 'Rendered routes.json is not valid JSON with a gateways map.'
-fi
 
 printf 'Rendered Slack router inputs in %s. No cluster resources changed.\n' "$output_dir"
 printf 'validate-installation is not applicable: this recipe changes no Installation input.\n'

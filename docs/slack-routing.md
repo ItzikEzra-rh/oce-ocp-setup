@@ -27,10 +27,7 @@ oce-slack-routing/slack-router:8080
   │  channel -> gateway id from routes.json
   ▼  HTTPS POST /slack/events, trusted private CA
 Agent gateway Services (openclaw-system, port 8080)
-  Triage Claw   C0EXAMPLE_TRIAGE
-  codex         C0EXAMPLE_CODEX
-  enmaas-glm    C0EXAMPLE_GLM
-  OmerAgent     C0EXAMPLE_OMER
+  one entry per Agent, taken from the operator-supplied route table
 ```
 
 The router listens on plain HTTP 8080; the OpenShift Route terminates TLS.
@@ -38,9 +35,13 @@ Gateways change from `mode: socket` to `mode: http` and verify the router's
 requests with the Slack signing secret. Each gateway keeps its own bot token for
 outbound Slack calls, so Agents remain separate pods with separate Secrets.
 
-The current installation has four Agents in four channels. The example route
-table also carries a fifth placeholder entry (`fifth-agent` / `C0REPLACEME`) so
-the next Agent can be added without restructuring the file.
+The route table is deployment input, not repository content. It lives in a file
+on the operator's machine (for example `~/.config/slack-router/routes.json`,
+mode `600`) and holds the real channel IDs and gateway URLs. The committed
+`manifests/slack-router/routes-configmap.yaml` is an illustrative example of the
+schema only; `scripts/prepare-slack-router --routes-file …` renders the
+operator's file over it in a private output directory. The repository never
+contains real channel IDs or gateway hostnames.
 
 ## Prerequisites from Phase 0
 
@@ -63,8 +64,9 @@ the next Agent can be added without restructuring the file.
    pods in `openclaw-system`. Add a `namespaceSelector` to
    `manifests/slack-router/networkpolicy.yaml` for every other Agent namespace.
 5. **Deployment inputs.** A router image pinned by digest, a file containing the
-   Slack signing secret outside both checkouts, and cert-manager only if a
-   custom host outside the cluster wildcard is required.
+   Slack signing secret outside both checkouts, a JSON route table outside the
+   repository, and cert-manager only if a custom host outside the cluster
+   wildcard is required.
 
 `scripts/validate-installation` is not applicable: this recipe changes no
 Installation, `values.yaml` or `deploy/` input.
@@ -82,10 +84,42 @@ export SLACK_ROUTER_IMAGE='quay.io/<org>/oce-slack-router@sha256:<digest>'
 
 export SLACK_SIGNING_SECRET_FILE="$HOME/.local/state/oce/slack-signing-secret"
 
+export SLACK_ROUTER_ROUTES_FILE="$HOME/.config/slack-router/routes.json"
+
 test -s "$SLACK_SIGNING_SECRET_FILE"
+
+test -s "$SLACK_ROUTER_ROUTES_FILE"
+
+chmod 600 "$SLACK_ROUTER_ROUTES_FILE"
 
 oc whoami
 ```
+
+## The route table
+
+Keep the real route table outside the repository, for example at
+`~/.config/slack-router/routes.json` with mode `600`:
+
+```json
+{
+  "gateways": {
+    "gateway-a": {
+      "baseUrl": "https://gateway-a.example.invalid:8443",
+      "channel": "C0EXAMPLE_TRIAGE",
+      "caBundleFile": "/etc/slack-router/ca/ca.crt"
+    }
+  }
+}
+```
+
+`scripts/prepare-slack-router --routes-file FILE` (or
+`SLACK_ROUTER_ROUTES_FILE`) validates that file against the schema the router
+enforces and renders it into the generated `routes-configmap.yaml`. It refuses a
+missing or empty file, invalid JSON, a non-`http(s)` `baseUrl`, an empty
+`gateways` map, a channel claimed by two gateways, and a file inside the
+repository. It warns when the file's mode is not `600`. The committed
+`manifests/slack-router/routes-configmap.yaml` is illustrative only and is never
+edited by the helper.
 
 Render into a private directory outside the checkout. The default host is
 `slack-router.<cluster apps domain>`; pass `--host` to choose another name. The
@@ -93,19 +127,17 @@ helper refuses an unpinned image, an existing Secret without `--force`, and an
 existing output directory without `--force`. It prints no secret values.
 
 ```bash
-scripts/prepare-slack-router
+scripts/prepare-slack-router --routes-file "$SLACK_ROUTER_ROUTES_FILE"
 ```
 
-Review the rendered `routes.json` and set each `baseUrl` to the real gateway
-Service name, namespace and port. The defaults are
-`https://gateway-<agent>.openclaw-system.svc:8080`; override them with
-`GATEWAY_TRIAGE_CLAW_URL`, `GATEWAY_CODEX_URL`, `GATEWAY_ENMAAS_GLM_URL`,
-`GATEWAY_OMERAGENT_URL`, and `GATEWAY_FIFTH_AGENT_URL` before rendering, or edit
-the rendered copy.
+The helper writes the routes file's content into the rendered
+`routes-configmap.yaml` verbatim after validating it. Review the rendered
+`routes.json` before applying; correct any mistake in the source file and render
+again rather than editing the rendered copy.
 
-Apply the prepared directory, not the template component. The template uses
-`${...}` placeholders and the rendered directory also contains the signing
-Secret and gateway CA ConfigMap.
+Apply the prepared directory, not the template component. The template still
+contains the Route host placeholder and the illustrative route table, and the
+rendered directory also contains the signing Secret and gateway CA ConfigMap.
 
 ```bash
 export SLACK_ROUTER_OUTPUT_DIRECTORY="${SLACK_ROUTER_OUTPUT_DIRECTORY:-$HOME/.local/state/oce/slack-router}"
@@ -266,6 +298,10 @@ output directory until the rollback is verified, then delete it.
 - **Secret handling.** The signing secret lives only in `slack-router-signing`
   and in the Agents' OCE Secrets. The helper writes it to a private file and
   never prints it; do not commit the rendered directory.
+- **Route table handling.** The real channel IDs and gateway URLs live in the
+  operator's `routes.json` (mode `600`), not in this repository. The committed
+  ConfigMap is an example; the rendered ConfigMap lands in the private output
+  directory and is rendered from the operator's file.
 - **Least privilege.** The router runs non-root with a read-only root
   filesystem, drops all capabilities, disables service account token
   automounting, and is admitted under the `restricted` Pod Security Standard.
