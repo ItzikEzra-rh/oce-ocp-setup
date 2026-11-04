@@ -1,0 +1,103 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: slack-router
+  namespace: oce-slack-routing
+  labels:
+    app.kubernetes.io/name: oce-slack-router
+    app.kubernetes.io/component: slack-router
+    app.kubernetes.io/part-of: oce
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oce-slack-router
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: oce-slack-router
+        app.kubernetes.io/component: slack-router
+        app.kubernetes.io/part-of: oce
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: router
+          # Pin the digest at deploy time. scripts/prepare-slack-router renders
+          # this file and refuses an unpinned reference.
+          image: quay.io/REPLACE_ME/oce-slack-router@sha256:REPLACE_ME
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+            - name: ROUTES_FILE
+              value: /etc/slack-router/routes.json
+            - name: SLACK_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: slack-router-signing
+                  key: signing-secret
+            - name: DELIVERY_TIMEOUT_MS
+              value: "8000"
+            - name: DELIVERY_MAX_ATTEMPTS
+              value: "3"
+            - name: LOG_LEVEL
+              value: info
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: routes
+              mountPath: /etc/slack-router/routes.json
+              subPath: routes.json
+              readOnly: true
+            # Rendered by scripts/prepare-slack-router from the private
+            # gateway CA; never commit a CA bundle to this repository.
+            - name: gateway-ca
+              mountPath: /etc/slack-router/ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: routes
+          configMap:
+            name: slack-router-routes
+        - name: gateway-ca
+          configMap:
+            name: slack-router-gateway-ca
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

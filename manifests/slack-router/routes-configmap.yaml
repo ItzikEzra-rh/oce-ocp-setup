@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: slack-router-routes
+  namespace: oce-slack-routing
+  labels:
+    app.kubernetes.io/name: oce-slack-router
+    app.kubernetes.io/component: slack-router
+    app.kubernetes.io/part-of: oce
+data:
+  routes.json: |
+    {
+      "gateways": {
+        "triage-claw": {
+          "baseUrl": "${GATEWAY_TRIAGE_CLAW_URL}",
+          "channel": "C0EXAMPLE_TRIAGE",
+          "caBundleFile": "/etc/slack-router/ca/ca.crt"
+        },
+        "codex": {
+          "baseUrl": "${GATEWAY_CODEX_URL}",
+          "channel": "C0EXAMPLE_CODEX",
+          "caBundleFile": "/etc/slack-router/ca/ca.crt"
+        },
+        "enmaas-glm": {
+          "baseUrl": "${GATEWAY_ENMAAS_GLM_URL}",
+          "channel": "C0EXAMPLE_GLM",
+          "caBundleFile": "/etc/slack-router/ca/ca.crt"
+        },
+        "omeragent": {
+          "baseUrl": "${GATEWAY_OMERAGENT_URL}",
+          "channel": "C0EXAMPLE_OMER",
+          "caBundleFile": "/etc/slack-router/ca/ca.crt"
+        },
+        "fifth-agent": {
+          "baseUrl": "${GATEWAY_FIFTH_AGENT_URL}",
+          "channel": "C0REPLACEME",
+          "caBundleFile": "/etc/slack-router/ca/ca.crt"
+        }
+      }
+    }

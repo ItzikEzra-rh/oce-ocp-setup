@@ -1,0 +1,23 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: slack-router
+  namespace: oce-slack-routing
+  labels:
+    app.kubernetes.io/name: oce-slack-router
+    app.kubernetes.io/component: slack-router
+    app.kubernetes.io/part-of: oce
+  annotations:
+    # Slack expects an acknowledgement within three seconds. The router acks
+    # before forwarding, so this only bounds a slow proxy or TLS handshake.
+    haproxy.router.openshift.io/timeout: 15s
+spec:
+  host: ${SLACK_ROUTER_HOST}
+  to:
+    kind: Service
+    name: slack-router
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
