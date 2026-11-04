@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Render the Slack router manifests into a private directory and prepare the
+# signing Secret and gateway CA ConfigMap inputs.
+#
+# This helper never applies cluster resources and never prints secret values.
+# It mirrors scripts/prepare-slack: prepare private inputs, inspect them, then
+# apply them deliberately.
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/prepare-slack-router [options]
+
+Render manifests/slack-router into a private output directory with the
+cluster's DNS domain, image digest, gateway Service URLs and CA bundle.
+
+Options:
+  --host HOST                 Public Route host (default: slack-router.<apps-domain>)
+  --image IMAGE               Router image pinned by digest (required)
+  --signing-secret-file FILE  File containing the Slack app signing secret (required)
+  --ca-file FILE              CA bundle used to verify the gateway certificate
+  --issuer NAME               Namespaced cert-manager Issuer holding the gateway CA
+  --output-dir DIR            Private output directory
+                              (default: $HOME/.local/state/oce/slack-router)
+  --force                     Replace an existing output directory or Secret
+  --render-only               Do not read the cluster. Requires --host, --image
+                              and --ca-file; skips the existing-Secret check.
+  -h, --help                  Show this help.
+
+Environment fallbacks:
+  KUBECONFIG, SLACK_ROUTER_HOST, SLACK_ROUTER_IMAGE, SLACK_SIGNING_SECRET_FILE,
+  SLACK_ROUTER_GATEWAY_CA_FILE, SLACK_ROUTER_ISSUER, SLACK_ROUTER_OUTPUT_DIRECTORY,
+  SLACK_ROUTER_GATEWAY_NAMESPACE, SLACK_ROUTER_GATEWAY_PORT,
+  GATEWAY_TRIAGE_CLAW_URL, GATEWAY_CODEX_URL, GATEWAY_ENMAAS_GLM_URL,
+  GATEWAY_OMERAGENT_URL, GATEWAY_FIFTH_AGENT_URL.
+
+scripts/validate-installation is not applicable: this recipe changes no
+Installation or Helm input. Validation is a local kustomize render plus
+`oc apply --dry-run=server` against the prepared directory.
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+repository=$(cd "$(dirname "$0")/.." && pwd -P)
+namespace='oce-slack-routing'
+signing_secret_name='slack-router-signing'
+ca_configmap_name='slack-router-gateway-ca'
+gateway_namespace="${SLACK_ROUTER_GATEWAY_NAMESPACE:-openclaw-system}"
+gateway_port="${SLACK_ROUTER_GATEWAY_PORT:-8080}"
+
+host="${SLACK_ROUTER_HOST:-}"
+image="${SLACK_ROUTER_IMAGE:-}"
+signing_secret_file="${SLACK_SIGNING_SECRET_FILE:-}"
+ca_file="${SLACK_ROUTER_GATEWAY_CA_FILE:-}"
+issuer="${SLACK_ROUTER_ISSUER:-}"
+output_dir="${SLACK_ROUTER_OUTPUT_DIRECTORY:-$HOME/.local/state/oce/slack-router}"
+force=false
+render_only=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) host="${2:?--host needs a value}"; shift 2 ;;
+    --image) image="${2:?--image needs a value}"; shift 2 ;;
+    --signing-secret-file) signing_secret_file="${2:?--signing-secret-file needs a value}"; shift 2 ;;
+    --ca-file) ca_file="${2:?--ca-file needs a value}"; shift 2 ;;
+    --issuer) issuer="${2:?--issuer needs a value}"; shift 2 ;;
+    --output-dir) output_dir="${2:?--output-dir needs a value}"; shift 2 ;;
+    --force) force=true; shift ;;
+    --render-only) render_only=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "Unknown option: $1 (use --help)" ;;
+  esac
+done
+
+command -v oc >/dev/null 2>&1 || die 'Install the oc client.'
+command -v envsubst >/dev/null 2>&1 || die 'Install envsubst (gettext).'
+
+# Keep rendered inputs outside the checkout.
+mkdir -p -- "$(dirname -- "$output_dir")"
+output_parent=$(cd -- "$(dirname -- "$output_dir")" && pwd -P)
+output_dir="$output_parent/$(basename -- "$output_dir")"
+case "$output_dir/" in
+  "$repository/"*) die 'Keep rendered Slack router inputs outside the checkout.' ;;
+esac
+
+[[ -n "$signing_secret_file" ]] || die 'Set --signing-secret-file to the Slack app signing secret file.'
+[[ -f "$signing_secret_file" && -s "$signing_secret_file" ]] ||
+  die "Signing secret file is missing or empty: $signing_secret_file"
+secret_parent=$(cd -- "$(dirname -- "$signing_secret_file")" && pwd -P)
+case "$secret_parent/" in
+  "$repository/"*) die 'Keep the Slack signing secret outside the repository.' ;;
+esac
+
+if [[ "$render_only" != true ]]; then
+  : "${KUBECONFIG:?Set the dedicated target-cluster kubeconfig}"
+  oc whoami
+  oc whoami --show-server || true
+  oc config current-context || true
+fi
+
+if [[ -z "$host" ]]; then
+  [[ "$render_only" != true ]] || die '--render-only requires --host or SLACK_ROUTER_HOST.'
+  apps_domain=$(oc get ingress.config.openshift.io cluster -o jsonpath='{.spec.domain}')
+  [[ -n "$apps_domain" ]] || die 'Could not read the cluster apps domain.'
+  host="slack-router.$apps_domain"
+fi
+
+[[ -n "$image" ]] || die 'Set --image or SLACK_ROUTER_IMAGE.'
+case "$image" in
+  *'@sha256:'*) ;;
+  *) die 'Pin the router image by digest: quay.io/<org>/oce-slack-router@sha256:<digest>' ;;
+esac
+if [[ "$image" == *REPLACE_ME* && "$render_only" != true ]]; then
+  die 'Replace the REPLACE_ME image digest before rendering a real deployment.'
+fi
+
+default_gateway_url() {
+  printf 'https://gateway-%s.%s.svc:%s' "$1" "$gateway_namespace" "$gateway_port"
+}
+
+GATEWAY_TRIAGE_CLAW_URL="${GATEWAY_TRIAGE_CLAW_URL:-$(default_gateway_url triage-claw)}"
+GATEWAY_CODEX_URL="${GATEWAY_CODEX_URL:-$(default_gateway_url codex)}"
+GATEWAY_ENMAAS_GLM_URL="${GATEWAY_ENMAAS_GLM_URL:-$(default_gateway_url enmaas-glm)}"
+GATEWAY_OMERAGENT_URL="${GATEWAY_OMERAGENT_URL:-$(default_gateway_url omeragent)}"
+GATEWAY_FIFTH_AGENT_URL="${GATEWAY_FIFTH_AGENT_URL:-$(default_gateway_url fifth-agent)}"
+export GATEWAY_TRIAGE_CLAW_URL GATEWAY_CODEX_URL GATEWAY_ENMAAS_GLM_URL
+export GATEWAY_OMERAGENT_URL GATEWAY_FIFTH_AGENT_URL
+export SLACK_ROUTER_HOST="$host"
+export SLACK_ROUTER_IMAGE="$image"
+
+ca_tmp=''
+cleanup() {
+  [[ -z "$ca_tmp" ]] || rm -f -- "$ca_tmp"
+}
+trap cleanup EXIT
+
+ca_tmp=$(mktemp)
+chmod 600 "$ca_tmp"
+
+if [[ -n "$ca_file" ]]; then
+  [[ -f "$ca_file" && -s "$ca_file" ]] || die "CA bundle is missing or empty: $ca_file"
+  cp -- "$ca_file" "$ca_tmp"
+else
+  [[ "$render_only" != true ]] || die '--render-only requires --ca-file or SLACK_ROUTER_GATEWAY_CA_FILE.'
+  gateway_cert=$(oc -n "$gateway_namespace" get gateway oce-agent-gateways \
+    -o jsonpath='{range .spec.listeners[?(@.name=="https")]}{.tls.certificateRefs[0].name}{end}')
+  [[ -n "$gateway_cert" ]] || die "Could not find the https listener certificate on gateway/$gateway_namespace/oce-agent-gateways."
+  if [[ -z "$issuer" ]]; then
+    issuer=$(oc -n "$gateway_namespace" get certificate "$gateway_cert" \
+      -o jsonpath='{.spec.issuerRef.name}')
+    [[ -n "$issuer" ]] || die "Could not read the issuer for certificate/$gateway_namespace/$gateway_cert."
+  fi
+  ca_secret=$(oc -n "$gateway_namespace" get issuer "$issuer" \
+    -o jsonpath='{.spec.ca.secretName}' 2>/dev/null || true)
+  if [[ -n "$ca_secret" ]]; then
+    oc -n "$gateway_namespace" get secret "$ca_secret" -o jsonpath='{.data.tls\.crt}' |
+      base64 -d > "$ca_tmp"
+  else
+    leaf_secret=$(oc -n "$gateway_namespace" get certificate "$gateway_cert" \
+      -o jsonpath='{.spec.secretName}')
+    [[ -n "$leaf_secret" ]] || die "Could not read the Secret name for certificate/$gateway_namespace/$gateway_cert."
+    oc -n "$gateway_namespace" get secret "$leaf_secret" -o jsonpath='{.data.ca\.crt}' |
+      base64 -d > "$ca_tmp"
+  fi
+fi
+
+grep -q 'BEGIN CERTIFICATE' "$ca_tmp" ||
+  die 'The gateway CA bundle is not PEM; pass --ca-file with the private CA certificate.'
+
+if [[ "$render_only" != true && "$force" != true ]]; then
+  if oc -n "$namespace" get secret "$signing_secret_name" >/dev/null 2>&1; then
+    die "Secret $namespace/$signing_secret_name already exists; pass --force to replace it."
+  fi
+fi
+
+if [[ -e "$output_dir" ]]; then
+  [[ -d "$output_dir" ]] || die "Output path exists and is not a directory: $output_dir"
+  [[ "$force" == true ]] || die "Output directory exists: $output_dir (pass --force to reuse it)."
+fi
+install -d -m 700 -- "$output_dir"
+chmod 700 -- "$output_dir"
+
+subst_vars='$SLACK_ROUTER_HOST $GATEWAY_TRIAGE_CLAW_URL $GATEWAY_CODEX_URL $GATEWAY_ENMAAS_GLM_URL $GATEWAY_OMERAGENT_URL $GATEWAY_FIFTH_AGENT_URL'
+for name in namespace deployment service route networkpolicy routes-configmap; do
+  envsubst "$subst_vars" < "$repository/manifests/slack-router/$name.yaml" > "$output_dir/$name.yaml"
+done
+
+# The template keeps a visible digest placeholder rather than an empty tag.
+# Replace that exact literal with the operator-supplied digest.
+python3 -I - "$output_dir/deployment.yaml" "$image" <<'PY'
+import sys
+
+path, image = sys.argv[1], sys.argv[2]
+placeholder = 'quay.io/REPLACE_ME/oce-slack-router@sha256:REPLACE_ME'
+with open(path, encoding='utf-8') as handle:
+    text = handle.read()
+if placeholder not in text:
+    raise SystemExit('The deployment template lost its image placeholder.')
+with open(path, 'w', encoding='utf-8') as handle:
+    handle.write(text.replace(placeholder, image, 1))
+PY
+
+# Client-side rendering only. The value is written to the private directory,
+# never to stdout.
+oc create secret generic "$signing_secret_name" \
+  --namespace "$namespace" \
+  --from-file="signing-secret=$signing_secret_file" \
+  --dry-run=client -o yaml > "$output_dir/signing-secret.yaml"
+
+oc create configmap "$ca_configmap_name" \
+  --namespace "$namespace" \
+  --from-file="ca.crt=$ca_tmp" \
+  --dry-run=client -o yaml > "$output_dir/gateway-ca-configmap.yaml"
+
+cat > "$output_dir/kustomization.yaml" <<'EOF'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - routes-configmap.yaml
+  - gateway-ca-configmap.yaml
+  - signing-secret.yaml
+  - deployment.yaml
+  - service.yaml
+  - route.yaml
+  - networkpolicy.yaml
+EOF
+
+printf '{\n  "host": "%s",\n  "image": "%s",\n  "issuer": "%s",\n  "gatewayNamespace": "%s",\n  "gatewayPort": "%s"\n}\n' \
+  "$host" "$image" "${issuer:-}" "$gateway_namespace" "$gateway_port" > "$output_dir/metadata.json"
+
+oc kustomize "$output_dir" >/dev/null
+
+if command -v yq >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  yq -e '.data["routes.json"]' "$output_dir/routes-configmap.yaml" | jq -e '.gateways | length > 0' >/dev/null ||
+    die 'Rendered routes.json is not valid JSON with a gateways map.'
+fi
+
+printf 'Rendered Slack router inputs in %s. No cluster resources changed.\n' "$output_dir"
+printf 'validate-installation is not applicable: this recipe changes no Installation input.\n'
+printf 'Review the files, then apply with: oc apply -k %q\n' "$output_dir"
+printf 'For a server-side dry run, create the namespace first: oc apply -f %q\n' "$output_dir/namespace.yaml"
+printf 'Then: oc apply --dry-run=server -k %q\n' "$output_dir"
+printf 'No secret values were printed.\n'
