@@ -96,6 +96,9 @@ entry points: direct user access and OCC-authorized administration.
 To connect an existing Agent to Slack, follow [Slack setup](slack.md). It enables
 both installation proxy paths before configuring the Agent in OCC.
 
+To route one Slack app across several per-Agent gateways instead of one Socket
+Mode connection per gateway, follow [Slack routing](slack-routing.md).
+
 After deploying OCC once, follow the [additional Agent recipe](agents.md).
 Each Codex Agent gets its own Namespace and Control UI Route. All Agents use
 the Installation’s existing images.
